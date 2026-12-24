@@ -11,6 +11,8 @@ import {
   getVideoPrefetcher,
   getNextEpisodePrefetcher,
 } from '@/lib/video-prefetcher';
+import { attachVolumeBoost, type VolumeBoostHandle } from '@/lib/volume-boost';
+import { CONTROL_SHOW_CLASS, syncMiniProgressBar } from '@/lib/mini-progress-bar';
 import { loadCacheSettings } from '@/lib/video-cache';
 import { formatTime } from '@/lib/utils';
 import { fetchDanmuComments, cleanTitle } from '@/lib/danmu';
@@ -68,6 +70,16 @@ interface PlayerShellProps {
    * 是否连播下一集仍由 autoplayNext 决定。
    */
   autoSkipSegments: boolean;
+  /**
+   * 音量放大（Web Audio 增益链）：默认 false。
+   * 关闭时完全不接入音频链路；播放中改开关由 setBoost 走「直通/增益」切换。
+   */
+  volumeBoost: boolean;
+  /**
+   * 底部细进度条（默认 true）：控制栏收起后是否在画面底边常驻一条 3px 进度线。
+   * 关闭后收起即完全隐藏。类名同步见 lib/mini-progress-bar.ts。
+   */
+  miniProgressBar?: boolean;
   /** 中段两步态的起点：由页面层持有，面板与快捷键共用同一份状态 */
   pendingStart: number | null;
   /** 更新中段起点；null 表示取消或已消费 */
@@ -110,6 +122,8 @@ export function PlayerShell({
   autoplayNext,
   skipMark,
   autoSkipSegments,
+  volumeBoost,
+  miniProgressBar = true,
   pendingStart,
   onPendingStart,
   onPlayerApi,
@@ -137,6 +151,7 @@ export function PlayerShell({
   // 弹幕开关状态
   const danmuOnRef = useRef(true);
   const hlsRef = useRef<Hls | null>(null);
+  const volumeBoostRef = useRef<VolumeBoostHandle | null>(null);
   const [error, setError] = useState('');
   const [hint, setHint] = useState('');
   // 起播前的品牌占位图（沿用旧版 nomedia 素材），实际开始播放后隐藏
@@ -145,14 +160,14 @@ export function PlayerShell({
 
   // 始终持有最新 props/回调，避免重建播放器
   const propsRef = useRef({
-    url, title, adFilter, autoplayNext, skipMark, autoSkipSegments,
+    url, title, adFilter, autoplayNext, skipMark, autoSkipSegments, volumeBoost, miniProgressBar,
     pendingStart, onPendingStart, onPlayerApi, onRecordSegment,
     episodeKey, episode, nextUrl, nextEpisodeKey,
     getRestorePosition, onTimeUpdate, onEnded, onPause, onQuality, onRequestSwitchSource,
     onPrevEpisode, onNextEpisode, hasPrevEpisode, hasNextEpisode,
   });
   propsRef.current = {
-    url, title, adFilter, autoplayNext, skipMark, autoSkipSegments,
+    url, title, adFilter, autoplayNext, skipMark, autoSkipSegments, volumeBoost, miniProgressBar,
     pendingStart, onPendingStart, onPlayerApi, onRecordSegment,
     episodeKey, episode, nextUrl, nextEpisodeKey,
     getRestorePosition, onTimeUpdate, onEnded, onPause, onQuality, onRequestSwitchSource,
@@ -173,6 +188,9 @@ export function PlayerShell({
   const videoErrorRetryUsedRef = useRef(false);
   // 进度恢复每集只执行一次（MANIFEST_PARSED 可能因代理回退再次触发）
   const restoredRef = useRef(false);
+  // 同集内重建播放链路（广告过滤开关）时用当前播放头覆盖 DB/URL 里的旧进度，
+  // 避免切开关就跳回 ?position= 或 5s 节流前的位置。
+  const restoreOverrideRef = useRef<number | null>(null);
   // 某些 HLS 源在 MANIFEST_PARSED 时 duration 仍未就绪，延迟到媒体元数据可用后恢复
   const restoreCleanupRef = useRef<(() => void) | null>(null);
   // timeupdate 续跑预取的游标：必须按集清零，否则会沿用上一集的时间戳推迟首次续跑
@@ -348,19 +366,14 @@ export function PlayerShell({
     propsRef.current.onEnded?.();
   };
 
-  /**
-   * 初始化/切换 HLS。allowProxyFallback：直连致命网络错误（CORS/防盗链/分片被拒）时，
-   * 自动改走同源 cookie 鉴权的 /api/proxy 重试一次。
-   * 注意：不销毁 ArtPlayer，只销毁并重建 hls，从而保留网页全屏等播放器状态。
-   */
-  const setupHls = (video: HTMLVideoElement, mediaUrl: string, allowProxyFallback: boolean) => {
+  /** mp4/webm 等直链交给原生 video，不经过 hls.js（直播播放器已有同样分支） */
+  const isNativeMediaUrl = (url: string): boolean =>
+    /\.(mp4|m4v|mov|webm|ogv|ogg)(?:[?#]|$)/i.test(url.split(/[?#]/, 1)[0]);
+
+  /** 进度恢复监听：HLS 与原生直链共用，重建链路时只挂一份 */
+  const attachRestoreListeners = (video: HTMLVideoElement, mediaUrl: string): (() => void) => {
     restoreCleanupRef.current?.();
     restoreCleanupRef.current = null;
-    hlsRef.current?.destroy();
-    currentMediaUrlRef.current = mediaUrl;
-    const hls = new Hls(buildHlsConfig());
-    hlsRef.current = hls;
-
     let restoreInFlight = false;
     const restoreAndStart = async () => {
       if (restoredRef.current || restoreInFlight) return;
@@ -372,7 +385,10 @@ export function PlayerShell({
 
       restoreInFlight = true;
       try {
-        const saved = (await propsRef.current.getRestorePosition?.()) ?? 0;
+        // 同集重建（广告过滤开关）时用当前播放头，不用 DB/URL 里的旧位置
+        const override = restoreOverrideRef.current;
+        const saved = override ?? (await propsRef.current.getRestorePosition?.()) ?? 0;
+        if (override !== null) restoreOverrideRef.current = null;
         const currentDuration = artRef.current?.duration || video.duration || duration;
         let prefetchAnchor = video.currentTime;
         if (saved > 10 && Number.isFinite(currentDuration) && saved < currentDuration - 2) {
@@ -383,7 +399,7 @@ export function PlayerShell({
         restoredRef.current = true;
         restoreCleanupRef.current?.();
         restoreCleanupRef.current = null;
-        ensurePrefetch(mediaUrl, prefetchAnchor);
+        if (!isNativeMediaUrl(mediaUrl)) ensurePrefetch(mediaUrl, prefetchAnchor);
         video.play().catch(() => {});
       } catch {
         // IndexedDB 读取失败时不阻塞播放，后续事件仍可再次尝试恢复。
@@ -398,7 +414,32 @@ export function PlayerShell({
     restoreCleanupRef.current = () => {
       restoreEvents.forEach((event) => video.removeEventListener(event, onRestoreEvent));
     };
+    return () => { void restoreAndStart(); };
+  };
 
+  /**
+   * 初始化/切换播放链路。HLS 走 hls.js；mp4/webm 直链走原生 video。
+   * allowProxyFallback：直连致命网络错误（CORS/防盗链/分片被拒）时，
+   * 自动改走同源 cookie 鉴权的 /api/proxy 重试一次。
+   * 注意：不销毁 ArtPlayer，只重建播放链路，从而保留网页全屏等播放器状态。
+   */
+  const setupHls = (video: HTMLVideoElement, mediaUrl: string, allowProxyFallback: boolean) => {
+    restoreCleanupRef.current?.();
+    restoreCleanupRef.current = null;
+    hlsRef.current?.destroy();
+    hlsRef.current = null;
+    currentMediaUrlRef.current = mediaUrl;
+    const triggerRestore = attachRestoreListeners(video, mediaUrl);
+
+    if (isNativeMediaUrl(mediaUrl)) {
+      video.src = mediaUrl;
+      video.load();
+      video.play().catch(() => {});
+      return;
+    }
+
+    const hls = new Hls(buildHlsConfig());
+    hlsRef.current = hls;
     hls.loadSource(mediaUrl);
     hls.attachMedia(video);
 
@@ -409,8 +450,8 @@ export function PlayerShell({
         .map((level) => level.height)
         .filter((h): h is number => typeof h === 'number' && h > 0);
       if (heights.length > 0) reportQuality(Math.max(...heights));
-      // 进度恢复改由 restoreAndStart 处理：duration 未就绪时不消费标记，挂事件重试
-      void restoreAndStart();
+      // 进度恢复复用媒体事件那套：duration 未就绪时不消费标记，挂事件重试
+      triggerRestore();
     });
     // 播放链路恢复（FRAG_LOADED / MANIFEST_PARSED）：静默窗外清零连续失败计数
     hls.on(Hls.Events.FRAG_LOADED, () => recoveryRef.current?.markHealthy());
@@ -472,8 +513,12 @@ export function PlayerShell({
   };
 
   /** 换集：重置每集状态并切换到新 HLS 源（不重建 ArtPlayer）。 */
-  const loadEpisode = (targetUrl: string) => {
+  const loadEpisode = (targetUrl: string, restorePosition?: number) => {
     if (!targetUrl) return;
+    // 未传覆盖值即清掉上一次的临时位置，避免跨集误用
+    restoreOverrideRef.current = typeof restorePosition === 'number' && Number.isFinite(restorePosition)
+      ? restorePosition
+      : null;
     mediaHealthyRef.current = true;
     playbackStartedRef.current = false;
     videoErrorRetryUsedRef.current = false;
@@ -553,6 +598,11 @@ export function PlayerShell({
       aspectRatio: true,
       fullscreen: true,
       fullscreenWeb: true,
+      // 恒传 true，不跟设置项走：库的 miniProgressBar 插件只在构造时注册、运行时不可换，
+      // 而它正是「控制栏显示时摘掉 art-mini-progress-bar」的唯一维护者。设置项只负责
+      // 「关掉时不保留类名」（见下方 control 监听 + 开关变化的 useEffect）。
+      // 若这里按设置传 false，播放中把开关拨回「开」就没人再管这个类名，只能手动挂类，
+      // 而挂上去就会常驻——同组 CSS 会连带关掉底部渐变遮罩与进度圆点（实测过）。
       miniProgressBar: true,
       mutex: true,
       backdrop: true,
@@ -593,6 +643,26 @@ export function PlayerShell({
       },
     });
     artRef.current = art;
+
+    // 音量放大：起播后（src 已就绪）才挂 Web Audio 增益图，避免空 src / CORS 误判。
+    // 默认关闭（设置项 volumeBoost）：不接入时完全不碰音频链路。
+    // 纯附加：不改动 ArtPlayer 的 volume/滑块/快捷键；失败时原样播放。
+    art.on('video:playing', () => {
+      if (!propsRef.current.volumeBoost) return;
+      if (!volumeBoostRef.current) {
+        volumeBoostRef.current = attachVolumeBoost(art.video);
+      }
+    });
+
+    // 底部细进度条：库插件先按 control 事件挂/摘类，我们紧随其后把类名收敛到
+    // 「设置开启 且 控制栏已收起」这一个目标态。本监听注册在构造之后，同一次事件里
+    // 跑在插件处理器后面，所以关闭态下刚挂上的类会立刻被摘掉，收起后什么都不留。
+    art.on('control', (show: boolean) => {
+      syncMiniProgressBar(art.template?.$player?.classList, {
+        enabled: propsRef.current.miniProgressBar,
+        controlsShown: show,
+      });
+    });
 
     // 进度条区间可视化：初始渲染一次，换集 duration 变化时重绘
     renderSkipMarks();
@@ -961,6 +1031,8 @@ export function PlayerShell({
       }
       document.removeEventListener('keydown', shortcuts);
       document.removeEventListener('visibilitychange', saveOnHide);
+      volumeBoostRef.current?.dispose();
+      volumeBoostRef.current = null;
       if (hintTimerRef.current) clearTimeout(hintTimerRef.current);
       if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
       el?.removeEventListener('touchstart', onTouchStart);
@@ -987,6 +1059,34 @@ export function PlayerShell({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // —— 音量放大开关：播放中改设置即时生效，不必等重新起播 ——
+  // 关闭走「单位增益直通」而不是拆链：createMediaElementSource 之后元素输出只走
+  // 音频图，拆链会永久静音且无法恢复直连，所以只旁路增益与限幅。
+  useEffect(() => {
+    const video = artRef.current?.video as HTMLVideoElement | undefined;
+    if (!video) return;
+    if (volumeBoost) {
+      volumeBoostRef.current = attachVolumeBoost(video) ?? volumeBoostRef.current;
+      volumeBoostRef.current?.setBoost(true);
+    } else {
+      volumeBoostRef.current?.setBoost(false);
+    }
+  }, [volumeBoost]);
+
+  // —— 底部细进度条开关：播放中改设置即时生效，不用重开视频 ——
+  // 按「当前可见状态 + 设置」收敛，而不是无条件挂类：控制栏可见时挂着类名虽然不会让
+  // 控制栏跳位（库样式里 art-control-show 的规则排在后面），但同组的
+  // background-image:none 与 .art-progress-indicator{display:none!important} 会无条件
+  // 生效——底部渐变遮罩和进度圆点就这么没了。所以任何时候都不留常驻类名。
+  useEffect(() => {
+    const player = artRef.current?.template?.$player;
+    if (!player) return;
+    syncMiniProgressBar(player.classList, {
+      enabled: miniProgressBar,
+      controlsShown: player.classList.contains(CONTROL_SHOW_CLASS),
+    });
+  }, [miniProgressBar]);
 
   // —— 上/下集禁用态：走 ArtPlayer 的 controls API 更新样式，不直接改 DOM ——
   // 直接 querySelector 改 style 在控件重建（切全屏/播放器重绘）后不会恢复，且依赖内部 class 名。
@@ -1058,9 +1158,14 @@ export function PlayerShell({
   const firstAdFilterRef = useRef(true);
   useEffect(() => {
     if (firstAdFilterRef.current) { firstAdFilterRef.current = false; return; }
-    if (artRef.current && hlsRef.current) {
+    if (artRef.current) {
+      // 先把当前播放头落库（5s 节流可能还没写），再用它覆盖 DB/URL 里的旧位置；
       // 用当前实际媒体地址：代理回退生效时切广告过滤不应跳回直连形式
-      loadEpisode(currentMediaUrlRef.current || propsRef.current.url);
+      const current = artRef.current.currentTime;
+      if (typeof current === 'number' && Number.isFinite(current)) {
+        propsRef.current.onTimeUpdate?.(current, artRef.current.duration);
+      }
+      loadEpisode(currentMediaUrlRef.current || propsRef.current.url, current);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [adFilter]);

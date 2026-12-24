@@ -5,7 +5,12 @@ import type { SearchResultItem, VideoDetail } from './types';
  * 与旧版 js/api.js 逻辑对齐，迁移为纯函数以便单元测试。
  */
 
-const M3U8_PATTERN = /\$https?:\/\/[^"'\s]+?\.m3u8/g;
+// 查询串/片段只接受 RFC 3986 合法字符：避免把后续 HTML 标签（</p>）、中文标点（，。）
+// 或下一条 $https:// 链接吞进同一个地址。$ 在查询串里合法（签名 token 可能用到），
+// 仅当它紧跟 http(s):// 时才视为下一条链接的起始。' 与外层一致地排除。
+const M3U8_QUERY_CHAR = String.raw`(?:[A-Za-z0-9\-._~!&*+,;=:@/?%#\[\]()]|\$(?!https?:\/\/))`;
+const M3U8_QUERY = String.raw`(?:[?#]${M3U8_QUERY_CHAR}+)?`;
+const M3U8_PATTERN = new RegExp(String.raw`\$https?:\/\/[^"'\s]+?\.m3u8${M3U8_QUERY}`, 'g');
 
 const UA_HEADERS = {
   'User-Agent':
@@ -15,6 +20,18 @@ const UA_HEADERS = {
 
 export function cmsRequestHeaders(): Record<string, string> {
   return { ...UA_HEADERS };
+}
+
+/**
+ * 解析 CMS JSON 文本，保住大整数 ID。
+ *
+ * 有的源 vod_id 是 18 位（如 629547627293179909），超出 Number 安全整数范围，
+ * JSON.parse 会把它舍成 629547627293179900，detail 拿错 id 就查不到。
+ * 这里先把「键: 16 位以上整数」的值改成带引号的字符串，再 JSON.parse。
+ */
+export function parseCmsJson(text: string): unknown {
+  const safe = text.replace(/("(?:[^"\\]|\\.)*")\s*:\s*(-?\d{16,})(?=\s*[,}\]])/g, '$1:"$2"');
+  return JSON.parse(safe);
 }
 
 /** 搜索响应 → 统一结果列表 */
@@ -73,7 +90,8 @@ export function extractEpisodesFromPlayUrl(playUrl: string): string[] {
 export function extractM3u8FromText(text: string): string[] {
   if (!text) return [];
   const matches = text.match(M3U8_PATTERN) || [];
-  return matches.map((link) => link.replace(/^\$/, ''));
+  // 去掉前缀 $ 和「#第2集」这类分隔符留下的空 # / ?
+  return matches.map((link) => link.replace(/^\$/, '').replace(/[?#]+$/, ''));
 }
 
 /** 详情 JSON 响应 → 统一详情 */
@@ -123,7 +141,7 @@ export function parseDetailPageHtml(
   source: { key: string; name: string; url: string }
 ): VideoDetail {
   // 先尝试通用模式，再尝试非凡影视的日期哈希特征路径
-  let matches = html.match(/\$(https?:\/\/[^"'\s]+?\.m3u8)/g) || [];
+  let matches = html.match(new RegExp(String.raw`\$(https?:\/\/[^"'\s]+?\.m3u8${M3U8_QUERY})`, 'g')) || [];
   if (matches.length === 0) {
     matches = html.match(/\$(https?:\/\/[^"'\s]+?\/\d{8}\/\d+_[a-f0-9]+\/index\.m3u8)/g) || [];
   }
@@ -132,7 +150,8 @@ export function parseDetailPageHtml(
     let u = link.substring(1);
     const parenIndex = u.indexOf('(');
     if (parenIndex > 0) u = u.substring(0, parenIndex);
-    return u;
+    // 「#第2集」这类分隔符可能只留下一个空 # / ?
+    return u.replace(/[?#]+$/, '');
   });
 
   const titleMatch = html.match(/<h1[^>]*>([^<]+)<\/h1>/);
