@@ -16,7 +16,7 @@ export default function ErrorPage({
   reset: () => void;
 }) {
   useEffect(() => {
-    console.error('[LibreTV] 页面渲染异常:', error);
+    console.error('[ZaTV] 页面渲染异常:', error);
   }, [error]);
 
   return (
